@@ -39,6 +39,7 @@ Everything is orchestrated by **Apache Airflow** and runs in **Docker Compose**.
 | Ingestion | France-Travail REST API |
 | Storage | PostgreSQL 15 (Medallion) |
 | ETL | Python (pandas) |
+| Lakehouse ETL | Databricks (PySpark, Delta Lake, Unity Catalog, scheduled Job) |
 | API | FastAPI + SQLAlchemy |
 | Recommendations | scikit-learn (TF-IDF + cosine similarity), PyPDF2 (CV parsing) |
 | Auth | JWT (PyJWT) + PBKDF2-HMAC password hashing |
@@ -61,6 +62,9 @@ job-intelligent/
 │   └── eda_pipeline.py              # Bronze → Silver → Gold ETL
 ├── api/
 │   └── api.py                       # FastAPI app (jobs, stats, auth, recommend)
+├── databricks/
+│   ├── databricks.yml               # Asset Bundle: scheduled Job (bronze → silver → gold)
+│   └── notebooks/                   # PySpark / Delta Lake port of the Medallion ETL
 ├── frontend/                        # React + Vite SPA
 ├── sql/
 │   └── init.sql                     # Bootstraps all Postgres tables
@@ -189,6 +193,41 @@ python scrapers/eda_pipeline.py
 
 - **Bronze → Silver:** cleans text, standardizes titles, normalizes locations/dates, extracts skills, categorizes jobs (rebuilds each silver table per run).
 - **Silver → Gold:** merges both sources, deduplicates globally by `job_url`, rebuilds `gold_jobs`, and exports `scrapers/data/gold_jobs.csv` and `.json`.
+
+---
+
+## Databricks port (PySpark + Delta Lake)
+
+The same Medallion pipeline also runs on Databricks, in `databricks/`. Raw scraped records (exported from the Bronze layer as JSON) land in a Unity Catalog volume, and three PySpark notebooks build Delta tables:
+
+```
+/Volumes/workspace/bronze/raw_files/*.json
+        │  01_bronze   MERGE on job_url (idempotent, like ON CONFLICT DO NOTHING)
+        ▼
+workspace.bronze.{linkedin, france_travail}
+        │  02_silver   PySpark port of transform_bronze(): titles, locations, dates, skills, categories
+        ▼
+workspace.silver.{linkedin, france_travail}
+        │  03_gold     union + dedup by job_url, liquid clustering, data-quality asserts
+        ▼
+workspace.gold.jobs
+```
+
+| Notebook | What it does |
+|----------|--------------|
+| `00_setup.sql` | Creates the `bronze` / `silver` / `gold` schemas and the `raw_files` volume |
+| `01_bronze.py` | Reads raw JSON with an explicit schema, adds lineage columns, `MERGE`s into Bronze Delta tables |
+| `02_silver.py` | Native Spark column expressions (no UDFs) for cleaning, title standardization, skills extraction, categorization |
+| `03_gold.py` | Unifies sources, deduplicates, `CLUSTER BY (category, location)` + `OPTIMIZE`, quality checks, time travel |
+
+The notebooks run as a Databricks **Job** (`bronze → silver → gold`, serverless compute, daily at 12:00 UTC, 2 retries per task), defined in `databricks/databricks.yml`:
+
+```bash
+cd databricks
+databricks bundle validate
+databricks bundle deploy
+databricks bundle run medallion_pipeline
+```
 
 ---
 
